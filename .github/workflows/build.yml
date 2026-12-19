@@ -278,6 +278,11 @@ jobs:
 
       - uses: microsoft/setup-msbuild@v2
 
+      # The library must be built by the same compiler version as the plugin, and GitHub updates its compiler.
+      - name: Build AAX library
+        shell: cmd
+        run: msbuild HISE\tools\SDK\AAX\Libs\AAXLibrary\WinBuild\vs\AAXLibrary.vcxproj /t:Rebuild /p:Configuration=Release /p:Platform=x64 /v:minimal
+
       # HISE's generated build script looks for the Community edition, but GitHub installs Enterprise.
       - name: Link Visual Studio Community path to Enterprise
         shell: cmd
