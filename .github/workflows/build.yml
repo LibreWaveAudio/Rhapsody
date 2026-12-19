@@ -107,6 +107,10 @@ jobs:
             fi
           done
 
+      # HISE defaults to IPP outside macOS, but the nightly is built without it. With IPP off it uses FFTW.
+      - name: Set HISE to use FFTW
+        run: HISE/projects/standalone/Builds/LinuxMakefile/build/HISE set_hise_settings -hisepath:"$GITHUB_WORKSPACE/HISE" -ipp:0
+
       - name: Build Rhapsody and installer
         run: '"$GITHUB_WORKSPACE/Rhapsody/Packaging/Linux/build_linux.sh" 0 1 1'
 
@@ -255,9 +259,12 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.ASSETS_REPO_TOKEN }}
         run: |
-          mkdir -p tools/SDK/AAX
           gh release download assets --repo LibreWaveAudio/rhapsody-build-assets --pattern aax-sdk.zip --dir "$RUNNER_TEMP/assets-dl" --clobber
-          unzip -q "$RUNNER_TEMP/assets-dl/aax-sdk.zip" -d tools/SDK/AAX
+
+      - name: Extract AAX SDK
+        shell: pwsh
+        working-directory: HISE
+        run: Expand-Archive -Path "$env:RUNNER_TEMP/assets-dl/aax-sdk.zip" -DestinationPath tools/SDK/AAX -Force
 
       - name: Download HISE nightly binary
         shell: bash
@@ -270,6 +277,18 @@ jobs:
           cp "$RUNNER_TEMP/hise-dl/HISE.exe" "projects/standalone/Builds/VisualStudio2026/x64/Release/App/HISE.exe"
 
       - uses: microsoft/setup-msbuild@v2
+
+      # HISE's generated build script looks for the Community edition, but GitHub installs Enterprise.
+      - name: Link Visual Studio Community path to Enterprise
+        shell: cmd
+        run: |
+          if not exist "C:\Program Files\Microsoft Visual Studio\18\Community" mklink /J "C:\Program Files\Microsoft Visual Studio\18\Community" "C:\Program Files\Microsoft Visual Studio\18\Enterprise"
+          if not exist "C:\Program Files\Microsoft Visual Studio\18\Community\MSBuild\Current\Bin\MSBuild.exe" exit 1
+
+      # HISE defaults to IPP outside macOS, but the nightly is built without it. With IPP off it uses FFTW.
+      - name: Set HISE to use FFTW
+        shell: cmd
+        run: HISE\projects\standalone\Builds\VisualStudio2026\x64\Release\App\HISE.exe set_hise_settings -hisepath:"%GITHUB_WORKSPACE%\HISE" -ipp:0 -vs:2026
 
       - name: Build Rhapsody
         shell: cmd
