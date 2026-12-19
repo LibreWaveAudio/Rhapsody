@@ -1,0 +1,298 @@
+name: Build
+# Linux: builds the finished installer, which needs no signing.
+# Windows and macOS: compiles unsigned binaries only. Signing (Authenticode, Developer ID, PACE/AAX),
+# installers and notarization are done locally from the downloaded artifacts.
+# Runs when a push to main changes the version number in project_info.xml, or when started manually.
+on:
+  push:
+    branches: [main]
+    paths: [project_info.xml]
+  workflow_dispatch:
+    inputs:
+      platform:
+        description: 'Platform to build'
+        required: false
+        default: 'all'
+        type: choice
+        options:
+          - all
+          - windows
+          - macos
+          - linux
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    outputs:
+      build: ${{ steps.detect.outputs.build }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - id: detect
+        env:
+          EVENT: ${{ github.event_name }}
+          BEFORE: ${{ github.event.before }}
+        run: |
+          version() { git show "$1:project_info.xml" 2>/dev/null | grep '<Version' | cut -d'"' -f2; }
+          new=$(version HEAD)
+          old=$(version "$BEFORE" || true)
+          echo "Event: $EVENT, previous version: ${old:-unknown}, current version: $new"
+          if [ "$EVENT" = "workflow_dispatch" ] || [ "$new" != "$old" ]; then
+            echo "build=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "build=false" >> "$GITHUB_OUTPUT"
+          fi
+
+  # Built inside a Debian 11 container so the binaries only need glibc 2.31. HISE and Projucer come from
+  # the HISE nightly, which is also built on Debian 11. The Projucer in the JUCE repo needs a newer glibc.
+  build_linux:
+    needs: check
+    if: needs.check.outputs.build == 'true' && contains(fromJSON('["all","linux"]'), github.event.inputs.platform || 'all')
+    runs-on: ubuntu-latest
+    container: debian:11
+    steps:
+      - name: Install dependencies
+        run: |
+          # Debian 11 is end of life: its security packages now only exist on archive.debian.org.
+          sed -i 's|deb.debian.org/debian-security|archive.debian.org/debian-security|' /etc/apt/sources.list
+          apt-get update
+          apt-get -y install git ca-certificates curl build-essential make pkg-config llvm clang libfreetype6-dev libx11-dev libxinerama-dev \
+            libxrandr-dev libxcursor-dev mesa-common-dev libasound2-dev freeglut3-dev libxcomposite-dev \
+            libcurl4-gnutls-dev libgtk-3-dev libjack-jackd2-dev libwebkit2gtk-4.0-dev libpthread-stubs0-dev ladspa-sdk \
+            libfftw3-dev unzip binutils makeself
+          git config --global --add safe.directory '*'
+
+      - name: Checkout Rhapsody
+        uses: actions/checkout@v4
+        with:
+          path: Rhapsody
+      - name: Attach to branch
+        working-directory: Rhapsody
+        run: git checkout main
+
+      - name: Checkout HISE
+        uses: actions/checkout@v4
+        with:
+          repository: davidhealey/HISE
+          ref: master
+          path: HISE
+          submodules: false
+      - name: Checkout JUCE
+        working-directory: HISE
+        run: |
+          git submodule update --init JUCE
+          cd JUCE
+          git fetch origin
+          git checkout juce6
+          git pull origin juce6
+
+      - name: Extract SDKs
+        working-directory: HISE
+        run: cd tools/SDK && unzip -q sdk.zip
+
+      - name: Download HISE nightly binaries
+        working-directory: HISE
+        run: |
+          url=https://github.com/davidhealey/HISE/releases/download/nightly
+          mkdir -p projects/standalone/Builds/LinuxMakefile/build
+          curl -fsSL --retry 3 -o projects/standalone/Builds/LinuxMakefile/build/HISE "$url/HISE"
+          curl -fsSL --retry 3 -o JUCE/projucer/Projucer "$url/Projucer-linux-x64"
+          for f in projects/standalone/Builds/LinuxMakefile/build/HISE JUCE/projucer/Projucer; do
+            chmod +x "$f"
+            need=$(objdump -T "$f" | grep -o 'GLIBC_[0-9.]*' | sort -uV | tail -1)
+            echo "$f needs $need"
+            if [ "$(printf '%s\nGLIBC_2.31\n' "$need" | sort -V | tail -1)" != "GLIBC_2.31" ]; then
+              echo "::error::$f needs $need, but Debian 11 only has GLIBC_2.31"; exit 1
+            fi
+          done
+
+      - name: Build Rhapsody and installer
+        run: '"$GITHUB_WORKSPACE/Rhapsody/Packaging/Linux/build_linux.sh" 0 1 1'
+
+      - name: Check binaries and report glibc requirement
+        working-directory: Rhapsody/Packaging/Linux/payload
+        run: |
+          test -f standalone/Rhapsody || { echo "::error::Standalone was not built"; exit 1; }
+          test -n "$(find vst3 -name '*.so')" || { echo "::error::VST3 was not built"; exit 1; }
+          for f in standalone/Rhapsody $(find vst3 -name "*.so"); do
+            echo "$f needs $(objdump -T "$f" | grep -o 'GLIBC_[0-9.]*' | sort -uV | tail -1)"
+          done
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Rhapsody-linux
+          path: Rhapsody/Packaging/Linux/*.run
+          if-no-files-found: error
+          retention-days: 14
+
+  build_macos:
+    needs: check
+    if: needs.check.outputs.build == 'true' && contains(fromJSON('["all","macos"]'), github.event.inputs.platform || 'all')
+    # Pinned to macos-26 (Xcode 26), not macos-latest: Xcode 27 rejects deployment targets below macOS 12.
+    runs-on: macos-26
+    steps:
+      - name: Show Xcode version
+        run: xcodebuild -version
+      - name: Checkout Rhapsody
+        uses: actions/checkout@v4
+        with:
+          path: Rhapsody
+      - name: Attach to branch
+        working-directory: Rhapsody
+        run: git checkout main
+
+      - name: Checkout HISE
+        uses: actions/checkout@v4
+        with:
+          repository: davidhealey/HISE
+          ref: master
+          path: HISE
+          submodules: false
+      - name: Checkout JUCE
+        working-directory: HISE
+        run: |
+          git submodule update --init JUCE
+          cd JUCE
+          git fetch origin
+          git checkout juce6
+          git pull origin juce6
+
+      - name: Extract SDKs
+        working-directory: HISE
+        run: cd tools/SDK && tar -xf sdk.zip
+
+      - name: Download AAX SDK
+        working-directory: HISE
+        env:
+          GH_TOKEN: ${{ secrets.ASSETS_REPO_TOKEN }}
+        run: |
+          mkdir -p tools/SDK/AAX
+          gh release download assets --repo LibreWaveAudio/rhapsody-build-assets --pattern aax-sdk.zip --dir "$RUNNER_TEMP/assets-dl" --clobber
+          unzip -q "$RUNNER_TEMP/assets-dl/aax-sdk.zip" -d tools/SDK/AAX
+
+      - name: Download HISE nightly binary
+        working-directory: HISE
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release download nightly --repo davidhealey/HISE --pattern HISE.dmg --dir "$RUNNER_TEMP/hise-dl" --clobber
+          MOUNT_DIR=$(mktemp -d)
+          hdiutil attach "$RUNNER_TEMP/hise-dl/HISE.dmg" -mountpoint "$MOUNT_DIR" -nobrowse -quiet
+          mkdir -p projects/standalone/Builds/MacOSX/build/Release
+          cp -R "$MOUNT_DIR/HISE.app" projects/standalone/Builds/MacOSX/build/Release/
+          hdiutil detach "$MOUNT_DIR" -quiet
+
+      - name: Build Rhapsody
+        run: '"$GITHUB_WORKSPACE/Rhapsody/Packaging/macOS/build_osx.sh" 0 1 0 0 0'
+
+      # Fails the job if a binary is not universal or its Intel half needs a macOS newer than 10.14.
+      - name: Check architectures and minimum macOS
+        working-directory: Rhapsody/Packaging/macOS/payload
+        run: |
+          status=0
+          for f in */Contents/MacOS/*; do
+            archs=$(lipo -archs "$f")
+            minos=$(vtool -arch x86_64 -show-build "$f" | awk '/minos/ {print $2}')
+            echo "$f: archs=$archs minos(x86_64)=$minos"
+            for a in x86_64 arm64; do
+              case " $archs " in *" $a "*) ;; *) echo "::error::$f is not universal: no $a"; status=1 ;; esac
+            done
+            if [ "$(printf '%s\n10.14\n' "$minos" | sort -V | tail -1)" != "10.14" ]; then echo "::error::$f needs macOS $minos"; status=1; fi
+          done
+          exit $status
+
+      # Tarred so bundle symlinks and executable bits survive the artifact upload.
+      - name: Pack binaries
+        working-directory: Rhapsody/Packaging/macOS/payload
+        run: tar -czf "$GITHUB_WORKSPACE/Rhapsody-macos.tar.gz" Rhapsody.app Rhapsody.vst3 Rhapsody.component Rhapsody.aaxplugin
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Rhapsody-macos
+          path: Rhapsody-macos.tar.gz
+          retention-days: 14
+
+  build_windows:
+    needs: check
+    if: needs.check.outputs.build == 'true' && contains(fromJSON('["all","windows"]'), github.event.inputs.platform || 'all')
+    runs-on: windows-2025-vs2026
+    steps:
+      - name: Checkout Rhapsody
+        uses: actions/checkout@v4
+        with:
+          path: Rhapsody
+      - name: Attach to branch
+        shell: bash
+        working-directory: Rhapsody
+        run: git checkout main
+
+      - name: Checkout HISE
+        uses: actions/checkout@v4
+        with:
+          repository: davidhealey/HISE
+          ref: master
+          path: HISE
+          submodules: false
+      - name: Checkout JUCE
+        shell: bash
+        working-directory: HISE
+        run: |
+          git submodule update --init JUCE
+          cd JUCE
+          git fetch origin
+          git checkout juce6
+          git pull origin juce6
+
+      - name: Extract SDKs
+        shell: pwsh
+        working-directory: HISE
+        run: Expand-Archive -Path tools/SDK/sdk.zip -DestinationPath tools/SDK -Force
+
+      - name: Download AAX SDK
+        shell: bash
+        working-directory: HISE
+        env:
+          GH_TOKEN: ${{ secrets.ASSETS_REPO_TOKEN }}
+        run: |
+          mkdir -p tools/SDK/AAX
+          gh release download assets --repo LibreWaveAudio/rhapsody-build-assets --pattern aax-sdk.zip --dir "$RUNNER_TEMP/assets-dl" --clobber
+          unzip -q "$RUNNER_TEMP/assets-dl/aax-sdk.zip" -d tools/SDK/AAX
+
+      - name: Download HISE nightly binary
+        shell: bash
+        working-directory: HISE
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release download nightly --repo davidhealey/HISE --pattern HISE.exe --dir "$RUNNER_TEMP/hise-dl" --clobber
+          mkdir -p "projects/standalone/Builds/VisualStudio2026/x64/Release/App"
+          cp "$RUNNER_TEMP/hise-dl/HISE.exe" "projects/standalone/Builds/VisualStudio2026/x64/Release/App/HISE.exe"
+
+      - uses: microsoft/setup-msbuild@v2
+
+      - name: Build Rhapsody
+        shell: cmd
+        working-directory: Rhapsody
+        run: Packaging\Windows\build_windows.bat 0 1 0 0
+
+      # build_windows.bat carries on after a failed compile, so check that everything was produced.
+      - name: Check all binaries were built
+        shell: bash
+        working-directory: Rhapsody/Packaging/Windows/payload
+        run: |
+          status=0
+          for f in Rhapsody.exe Rhapsody.vst3 Rhapsody.aaxplugin/Contents/x64/Rhapsody.aaxplugin; do
+            [ -e "$f" ] || { echo "::error::$f was not built"; status=1; }
+          done
+          exit $status
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Rhapsody-windows
+          path: |
+            Rhapsody/Packaging/Windows/payload/Rhapsody.exe
+            Rhapsody/Packaging/Windows/payload/Rhapsody.vst3
+            Rhapsody/Packaging/Windows/payload/Rhapsody.aaxplugin
+          if-no-files-found: error
+          retention-days: 14
