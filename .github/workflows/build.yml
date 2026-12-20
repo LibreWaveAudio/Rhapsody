@@ -43,6 +43,20 @@ jobs:
           else
             echo "build=false" >> "$GITHUB_OUTPUT"
           fi
+      # If a HISE nightly is being built, wait for it so this build uses the new one.
+      - name: Wait for any running HISE nightly build
+        if: steps.detect.outputs.build == 'true'
+        timeout-minutes: 180
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          while true; do
+            running=$(gh run list --repo davidhealey/HISE --workflow nightly_build.yml --limit 10 --json status,url --jq '.[] | select(.status != "completed") | .url')
+            [ -n "$running" ] || break
+            echo "Waiting for $running"
+            sleep 60
+          done
+          echo "No HISE nightly build is running"
 
   # Built inside a Debian 11 container so the binaries only need glibc 2.31. HISE and Projucer come from
   # the HISE nightly, which is also built on Debian 11. The Projucer in the JUCE repo needs a newer glibc.
@@ -75,7 +89,7 @@ jobs:
         uses: actions/checkout@v4
         with:
           repository: davidhealey/HISE
-          ref: master
+          ref: refs/tags/nightly # The commit the HISE nightly was built from, so the app and source match
           path: HISE
           submodules: false
       - name: Checkout JUCE
@@ -150,7 +164,7 @@ jobs:
         uses: actions/checkout@v4
         with:
           repository: davidhealey/HISE
-          ref: master
+          ref: refs/tags/nightly # The commit the HISE nightly was built from, so the app and source match
           path: HISE
           submodules: false
       - name: Checkout JUCE
@@ -235,7 +249,7 @@ jobs:
         uses: actions/checkout@v4
         with:
           repository: davidhealey/HISE
-          ref: master
+          ref: refs/tags/nightly # The commit the HISE nightly was built from, so the app and source match
           path: HISE
           submodules: false
       - name: Checkout JUCE
