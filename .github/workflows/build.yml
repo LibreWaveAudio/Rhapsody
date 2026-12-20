@@ -46,7 +46,7 @@ jobs:
       # If a HISE nightly is being built, wait for it so this build uses the new one.
       - name: Wait for any running HISE nightly build
         if: steps.detect.outputs.build == 'true'
-        timeout-minutes: 180
+        timeout-minutes: 330
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -54,7 +54,7 @@ jobs:
             running=$(gh run list --repo davidhealey/HISE --workflow nightly_build.yml --limit 10 --json status,url --jq '.[] | select(.status != "completed") | .url')
             [ -n "$running" ] || break
             echo "Waiting for $running"
-            sleep 60
+            sleep 3600
           done
           echo "No HISE nightly build is running"
 
