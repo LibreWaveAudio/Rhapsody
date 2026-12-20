@@ -51,25 +51,6 @@ namespace App
 		Engine.setFrontendMacros(names);
 	}
 
-	inline function createDefaultLinkFile()
-	{
-		local filename = "";
-		local appData = FileSystem.getFolder(FileSystem.AppData);
-
-		switch (Engine.getOS())
-		{
-			case "OSX": filename = "LinkOSX"; break;
-			case "LINUX": filename = "LinkLinux"; break;
-			case "WIN": filename = "LinkWindows"; break;
-		}
-
-		local f = appData.getChildFile(filename);
-	
-		if (!isDefined(f) || !f.isFile())
-			f.writeString(appData.toString(appData.FullPath));		
-	}
-
 	//! Calls
-	createDefaultLinkFile();
 	registerMacros();
 }
